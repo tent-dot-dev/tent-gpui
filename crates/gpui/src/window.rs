@@ -1444,6 +1444,10 @@ enum InputModality {
     Touch,
 }
 
+/// How many bytes of images a window uploads to its atlas in one frame before it
+/// leaves the rest for the next frame. The image that crosses the line is still uploaded.
+const IMAGE_UPLOAD_BYTES_PER_FRAME: usize = 8 * 1024 * 1024;
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -1458,6 +1462,7 @@ pub struct Window {
     sprite_atlas: Arc<dyn PlatformAtlas>,
     image_atlas_cache: WindowImageAtlasCache,
     last_atlas_scale_factor: f32,
+    image_bytes_uploaded_this_frame: usize,
     text_system: Rc<WindowTextSystem>,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
@@ -2670,6 +2675,7 @@ impl Window {
             sprite_atlas,
             image_atlas_cache: WindowImageAtlasCache::new(MAX_INACTIVE_IMAGE_ATLAS_BYTES),
             last_atlas_scale_factor: scale_factor,
+            image_bytes_uploaded_this_frame: 0,
             text_system,
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
@@ -4087,6 +4093,7 @@ impl Window {
         // Set up the per-App arena for element allocation during this draw.
         // This ensures that multiple test Apps have isolated arenas.
         let arena_scope = ElementArenaScope::enter(&cx.element_arena);
+        self.image_bytes_uploaded_this_frame = 0;
 
         if self.platform_window.prepare_frame() {
             self.refresh();
@@ -5842,18 +5849,29 @@ impl Window {
             .saturating_mul(frame_size.height.0.max(0) as usize)
             .saturating_mul(4);
 
+        // Uploading an image to the atlas happens on the main thread and costs about a
+        // millisecond per 5 MB. When many images finish loading together, spread their
+        // uploads over frames instead of stalling one: past the budget, leave the image
+        // out of this frame and ask for another.
+        let over_budget = self.image_bytes_uploaded_this_frame >= IMAGE_UPLOAD_BYTES_PER_FRAME;
+        let mut uploaded = 0;
         let tile = self
             .sprite_atlas
             .get_or_insert_with(AtlasKey::from(params), &mut || {
-                Ok(Some((
-                    frame_size,
-                    Cow::Borrowed(
-                        data.as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index"),
-                    ),
-                )))
-            })?
-            .expect("Callback above only returns Some");
+                if over_budget {
+                    return Ok(None);
+                }
+                let bytes = data
+                    .as_bytes(frame_index)
+                    .expect("It's the caller's job to pass a valid frame index");
+                uploaded = bytes.len();
+                Ok(Some((frame_size, Cow::Borrowed(bytes))))
+            })?;
+        self.image_bytes_uploaded_this_frame += uploaded;
+        let Some(tile) = tile else {
+            self.request_animation_frame();
+            return Ok(());
+        };
 
         let frame_bytes = if frame_size.width.0 > 512 || frame_size.height.0 > 512 {
             self.sprite_atlas
