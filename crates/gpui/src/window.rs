@@ -18,14 +18,14 @@ use crate::{
     MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
     PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    RenderSvgParams, Replay, RequestFrameOptions, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
+    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
+    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -1495,6 +1495,7 @@ pub struct Window {
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+    target_presentation_timestamp: Option<f64>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
@@ -1510,6 +1511,7 @@ pub struct Window {
     pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) button_layout_observers: SingleSubscriberSet<AnyObserver>,
     active: Rc<Cell<bool>>,
+    high_rate_hint: bool,
     visibility: WindowVisibility,
     pub(crate) visibility_observers:
         SingleSubscriberSet<Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
@@ -2179,8 +2181,22 @@ impl Window {
                 let force_render =
                     mem::take(&mut deferred_force_render) || request_frame_options.force_render;
 
+                let high_rate_input = input_rate_tracker.borrow().is_high_rate();
                 let power_state = handle
-                    .update(&mut cx, |_, _, cx| (cx.thermal_state(), cx.power_mode()))
+                    .update(&mut cx, |_, window, cx| {
+                        let thermal_state = cx.thermal_state();
+                        let power_mode = cx.power_mode();
+                        window.set_high_rate_hint(
+                            high_rate_input
+                                && window.active.get()
+                                && power_mode != crate::PowerMode::LowPower
+                                && !matches!(
+                                    thermal_state,
+                                    ThermalState::Serious | ThermalState::Critical
+                                ),
+                        );
+                        (thermal_state, power_mode)
+                    })
                     .with_context(|| {
                         format!(
                             "reading power state for frame request for window {:?}",
@@ -2191,7 +2207,6 @@ impl Window {
 
                 // Keep presenting briefly after high-rate input to prevent display
                 // underclocking, but subject to the same power limits as redraws.
-                let high_rate_input = input_rate_tracker.borrow_mut().is_high_rate();
                 let has_next_frame_callbacks = !next_frame_callbacks.borrow().is_empty();
                 let has_demand_besides_animation = invalidator.is_dirty()
                     || force_render
@@ -2277,9 +2292,11 @@ impl Window {
                 if !pending_next_frame_callbacks.is_empty() {
                     handle
                         .update(&mut cx, |_, window, cx| {
-                            for callback in pending_next_frame_callbacks {
-                                callback(window, cx);
-                            }
+                            window.with_frame_timestamps(request_frame_options, |window| {
+                                for callback in pending_next_frame_callbacks {
+                                    callback(window, cx);
+                                }
+                            });
                         })
                         .with_context(|| {
                             format!(
@@ -2308,7 +2325,10 @@ impl Window {
                                     // atlas tile references after a GPU device recovery.
                                     window.refresh();
                                 }
-                                let arena_clear_needed = window.draw(cx);
+                                let arena_clear_needed = window
+                                    .with_frame_timestamps(request_frame_options, |window| {
+                                        window.draw(cx)
+                                    });
                                 window.advance_scene_animations(cx);
                                 window.present();
                                 arena_clear_needed.clear(cx);
@@ -2461,6 +2481,9 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, cx| {
                         window.active.set(active);
+                        if !active {
+                            window.set_high_rate_hint(false);
+                        }
                         if active && let Some(tabs) = window.platform_window.tabbed_windows() {
                             SystemWindowTabController::sync_tab_group(cx, tabs);
                         }
@@ -2695,6 +2718,7 @@ impl Window {
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame_callbacks,
+            target_presentation_timestamp: None,
             next_hitbox_id: HitboxId(0),
             native_views: Vec::new(),
             next_native_view_id: 0,
@@ -2715,6 +2739,7 @@ impl Window {
             appearance_observers: SingleSubscriberSet::new(),
             button_layout_observers: SingleSubscriberSet::new(),
             active,
+            high_rate_hint: false,
             visibility,
             visibility_observers: SingleSubscriberSet::new(),
             hovered,
@@ -3307,6 +3332,30 @@ impl Window {
     /// await points in async code.
     pub fn to_async(&self, cx: &App) -> AsyncWindowContext {
         AsyncWindowContext::new_context(cx.to_async(), self.handle)
+    }
+
+    /// When the frame being drawn is expected on screen, in seconds on the platform
+    /// display-link clock, during display-link frames on platforms that report it.
+    pub fn target_presentation_timestamp(&self) -> Option<f64> {
+        self.target_presentation_timestamp
+    }
+
+    fn with_frame_timestamps<T>(
+        &mut self,
+        options: RequestFrameOptions,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.target_presentation_timestamp = options.target_presentation_timestamp;
+        let result = run(self);
+        self.target_presentation_timestamp = None;
+        result
+    }
+
+    fn set_high_rate_hint(&mut self, active: bool) {
+        if self.high_rate_hint != active {
+            self.high_rate_hint = active;
+            self.platform_window.set_high_rate_hint(active);
+        }
     }
 
     /// Schedule the given closure to be run directly after the current frame is rendered.
@@ -9870,6 +9919,50 @@ mod tests {
             test_window.frame_wake_count() > baseline || callback_ran.get(),
             "a frame request with pending next-frame callbacks must either run them or re-arm the frame source"
         );
+    }
+
+    #[gpui::test]
+    fn test_platform_frame_timestamps_are_available_during_callbacks_and_draw(
+        cx: &mut TestAppContext,
+    ) {
+        struct FrameTimingView(Rc<Cell<Option<f64>>>);
+
+        impl Render for FrameTimingView {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(window.target_presentation_timestamp());
+                div()
+            }
+        }
+
+        let rendered_timestamp = Rc::new(Cell::new(None));
+        let window = cx.add_window(|_, _| FrameTimingView(rendered_timestamp.clone()));
+        let test_window = cx.test_window(window.into());
+        for expected in [Some(42.008), None] {
+            let callback_timestamp = Rc::new(Cell::new(None));
+            window
+                .update(cx, |_, window, _| {
+                    let callback_timestamp = callback_timestamp.clone();
+                    window.on_next_frame(move |window, _| {
+                        callback_timestamp.set(Some(window.target_presentation_timestamp()));
+                    });
+                })
+                .unwrap();
+
+            test_window.simulate_frame_request(RequestFrameOptions {
+                require_presentation: true,
+                force_render: true,
+                target_presentation_timestamp: expected,
+                ..Default::default()
+            });
+
+            assert_eq!(callback_timestamp.get(), Some(expected));
+            assert_eq!(rendered_timestamp.get(), expected);
+            window
+                .update(cx, |_, window, _| {
+                    assert_eq!(window.target_presentation_timestamp(), None);
+                })
+                .unwrap();
+        }
     }
 
     #[gpui::test]

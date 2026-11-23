@@ -6,6 +6,7 @@ use objc2::{
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
 pub use objc2_quartz_core::CADisplayLink;
+use objc2_quartz_core::{CAFrameRateRange, CAFrameRateRangeDefault};
 use std::cell::{Cell, RefCell};
 
 struct DisplayLinkTargetIvars {
@@ -137,6 +138,24 @@ impl DisplayLink {
         self.link.isPaused()
     }
 
+    /// Sets the refresh rate range in hertz, or restores the system default.
+    pub fn set_preferred_frame_rate_range(&self, range: Option<(f32, f32, f32)>) {
+        let range = match range {
+            Some((minimum, maximum, preferred)) => {
+                CAFrameRateRange::new(minimum, maximum, preferred)
+            }
+            // SAFETY: the constant exists on every OS version with `CADisplayLink`.
+            None => unsafe { CAFrameRateRangeDefault },
+        };
+        self.link.setPreferredFrameRateRange(range);
+    }
+
+    /// When the next frame is expected on screen, in seconds on the
+    /// `CACurrentMediaTime` clock. Zero before the link first fires.
+    pub fn target_timestamp(&self) -> f64 {
+        self.link.targetTimestamp()
+    }
+
     pub fn invalidate(&self) {
         if !self.invalidated.replace(true) {
             self.link.invalidate();
@@ -206,6 +225,8 @@ impl FrameDemand {
 pub struct DisplayLinkFrames {
     link: RefCell<DisplayLink>,
     demand: FrameDemand,
+    /// Whether interactive input asked for the display's highest refresh rate.
+    high_rate: Cell<bool>,
 }
 
 impl DisplayLinkFrames {
@@ -217,6 +238,7 @@ impl DisplayLinkFrames {
         Self {
             link: RefCell::new(DisplayLink::new_paused(main_thread, create, callback)),
             demand: FrameDemand::default(),
+            high_rate: Cell::new(false),
         }
     }
 
@@ -239,6 +261,29 @@ impl DisplayLinkFrames {
     /// frame demand and paused state.
     pub fn rebuild(&self, create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>) {
         self.link.borrow_mut().recreate(create);
+        if self.high_rate.get() {
+            self.apply_high_rate(true);
+        }
+    }
+
+    /// Asks for the display's highest refresh rate while interactive input is
+    /// active, and the system default otherwise.
+    pub fn set_high_rate_hint(&self, active: bool) {
+        if self.high_rate.replace(active) != active {
+            self.apply_high_rate(active);
+        }
+    }
+
+    fn apply_high_rate(&self, active: bool) {
+        if let Ok(link) = self.link.try_borrow() {
+            link.set_preferred_frame_rate_range(active.then_some((60.0, 120.0, 120.0)));
+        }
+    }
+
+    /// When the frame being drawn is expected on screen, in seconds on the
+    /// `CACurrentMediaTime` clock, or `None` before the link first fires.
+    pub fn target_presentation_timestamp(&self) -> Option<f64> {
+        Some(self.link.borrow().target_timestamp()).filter(|time| time.is_finite() && *time > 0.0)
     }
 
     pub fn wake(&self) {

@@ -2241,6 +2241,12 @@ impl PlatformWindow for MacWindow {
         }
     }
 
+    fn set_high_rate_hint(&self, active: bool) {
+        if let Some(view_link) = &self.2 {
+            view_link.set_high_rate_hint(active);
+        }
+    }
+
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
         let view_link = Rc::downgrade(self.2.as_ref()?);
         Some(Rc::new(move || {
@@ -3696,6 +3702,7 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
+        target_presentation_timestamp: frames.target_presentation_timestamp(),
         ..Default::default()
     });
     window_state.lock().request_frame_callback = Some(callback);
