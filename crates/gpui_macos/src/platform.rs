@@ -382,44 +382,35 @@ impl MacPlatform {
                     };
 
                     let item;
-                    if let Some(keystrokes) = keystrokes {
-                        if keystrokes.len() == 1 {
-                            let keystroke = &keystrokes[0];
-                            let mut mask = NSEventModifierFlags::empty();
-                            for (modifier, flag) in &[
-                                (
-                                    keystroke.modifiers().platform,
-                                    NSEventModifierFlags::Command,
-                                ),
-                                (keystroke.modifiers().control, NSEventModifierFlags::Control),
-                                (keystroke.modifiers().alt, NSEventModifierFlags::Option),
-                                (keystroke.modifiers().shift, NSEventModifierFlags::Shift),
-                            ] {
-                                if *modifier {
-                                    mask |= *flag;
-                                }
+                    if let Some(keystrokes) = keystrokes
+                        && keystrokes.len() == 1
+                    {
+                        let keystroke = &keystrokes[0];
+                        let mut mask = NSEventModifierFlags::empty();
+                        for (modifier, flag) in &[
+                            (
+                                keystroke.modifiers().platform,
+                                NSEventModifierFlags::Command,
+                            ),
+                            (keystroke.modifiers().control, NSEventModifierFlags::Control),
+                            (keystroke.modifiers().alt, NSEventModifierFlags::Option),
+                            (keystroke.modifiers().shift, NSEventModifierFlags::Shift),
+                        ] {
+                            if *modifier {
+                                mask |= *flag;
                             }
-
-                            item = NSMenuItem::initWithTitle_action_keyEquivalent(
-                                NSMenuItem::alloc(self.1),
-                                &NSString::from_str(name),
-                                Some(selector),
-                                &NSString::from_str(
-                                    key_to_menu_equivalent(keystroke.key()).as_ref(),
-                                ),
-                            );
-                            if Self::os_version() >= Version::new(12, 0, 0) {
-                                item.setAllowsAutomaticKeyEquivalentLocalization(false);
-                            }
-                            item.setKeyEquivalentModifierMask(mask);
-                        } else {
-                            item = NSMenuItem::initWithTitle_action_keyEquivalent(
-                                NSMenuItem::alloc(self.1),
-                                &NSString::from_str(name),
-                                Some(selector),
-                                &NSString::from_str(""),
-                            );
                         }
+
+                        item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                            NSMenuItem::alloc(self.1),
+                            &NSString::from_str(name),
+                            Some(selector),
+                            &NSString::from_str(key_to_menu_equivalent(keystroke.key()).as_ref()),
+                        );
+                        if Self::os_version() >= Version::new(12, 0, 0) {
+                            item.setAllowsAutomaticKeyEquivalentLocalization(false);
+                        }
+                        item.setKeyEquivalentModifierMask(mask);
                     } else {
                         item = NSMenuItem::initWithTitle_action_keyEquivalent(
                             NSMenuItem::alloc(self.1),
@@ -427,6 +418,9 @@ impl MacPlatform {
                             Some(selector),
                             &NSString::from_str(""),
                         );
+                        // AppKit starts every item at Command, and `performKeyEquivalent:`
+                        // matches an empty equivalent with Command to the first such item.
+                        item.setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
                     }
 
                     if *checked {
@@ -434,8 +428,7 @@ impl MacPlatform {
                     }
                     item.setEnabled(!disabled);
 
-                    let tag = actions.len() as NSInteger;
-                    item.setTag(tag);
+                    item.setTag(MENU_ITEM_TAG_BASE + actions.len() as NSInteger);
                     actions.push(action.boxed_clone());
                     item
                 }
@@ -1558,17 +1551,26 @@ extern "C-unwind" fn open_urls(this: &AnyObject, _: Sel, _: *mut AnyObject, urls
     }
 }
 
+/// GPUI tags its menu items from here, so a sender GPUI didn't make, like an
+/// item AppKit or a web view adds (tagged 0 by default), never runs one of its actions.
+const MENU_ITEM_TAG_BASE: NSInteger = 1 << 32;
+
+/// The index in `menu_actions` of a menu item GPUI made, or `None` for a nil
+/// sender or anything else.
+fn gpui_menu_item_index(item: *mut AnyObject) -> Option<usize> {
+    // SAFETY: AppKit passes a valid sender or nil.
+    let item = unsafe { item.as_ref() }?.downcast_ref::<NSMenuItem>()?;
+    usize::try_from(item.tag().checked_sub(MENU_ITEM_TAG_BASE)?).ok()
+}
+
 extern "C-unwind" fn handle_menu_item(this: &AnyObject, _: Sel, item: *mut AnyObject) {
+    let Some(index) = gpui_menu_item_index(item) else {
+        return;
+    };
     unsafe {
         let platform = get_mac_platform(this);
         let mut lock = platform.0.lock();
         if let Some(mut callback) = lock.menu_command.take() {
-            let tag: NSInteger = if item.is_null() {
-                0
-            } else {
-                msg_send![item, tag]
-            };
-            let index = tag as usize;
             if let Some(action) = lock.menu_actions.get(index) {
                 let action = action.boxed_clone();
                 drop(lock);
@@ -1580,17 +1582,14 @@ extern "C-unwind" fn handle_menu_item(this: &AnyObject, _: Sel, item: *mut AnyOb
 }
 
 extern "C-unwind" fn validate_menu_item(this: &AnyObject, _: Sel, item: *mut AnyObject) -> Bool {
+    let Some(index) = gpui_menu_item_index(item) else {
+        return false.to_objc();
+    };
     unsafe {
         let mut result = false;
         let platform = get_mac_platform(this);
         let mut lock = platform.0.lock();
         if let Some(mut callback) = lock.validate_menu_command.take() {
-            let tag: NSInteger = if item.is_null() {
-                0
-            } else {
-                msg_send![item, tag]
-            };
-            let index = tag as usize;
             if let Some(action) = lock.menu_actions.get(index) {
                 let action = action.boxed_clone();
                 drop(lock);
@@ -1677,4 +1676,20 @@ unsafe extern "C" {
     pub(super) static kTISPropertyInputSourceIsASCIICapable: CFStringRef;
     pub(super) static kTISPropertyInputSourceType: CFStringRef;
     pub(super) static kTISTypeKeyboardInputMode: CFStringRef;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_foundation::NSObject;
+
+    #[test]
+    fn menu_actions_ignore_nil_and_foreign_senders() {
+        assert_eq!(gpui_menu_item_index(std::ptr::null_mut()), None);
+        let sender = NSObject::new();
+        assert_eq!(
+            gpui_menu_item_index(Retained::as_ptr(&sender).cast_mut().cast()),
+            None
+        );
+    }
 }
