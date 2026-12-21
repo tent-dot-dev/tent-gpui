@@ -16,8 +16,8 @@ use core_text::{
     font::CTFont,
     font_collection::CTFontCollectionRef,
     font_descriptor::{
-        CTFontDescriptor, kCTFontSlantTrait, kCTFontSymbolicTrait, kCTFontWeightTrait,
-        kCTFontWidthTrait,
+        CTFontDescriptor, TraitAccessors, kCTFontSlantTrait, kCTFontSymbolicTrait,
+        kCTFontWeightTrait, kCTFontWidthTrait,
     },
     line::CTLine,
     string_attributes::{kCTFontAttributeName, kCTParagraphStyleAttributeName},
@@ -170,7 +170,13 @@ impl PlatformTextSystem for AppleTextSystem {
 
             let candidate_properties = candidates
                 .iter()
-                .map(|font_id| lock.fonts[font_id.0].properties())
+                .map(|font_id| {
+                    let font = &lock.fonts[font_id.0];
+                    let mut properties = font.properties();
+                    properties.weight =
+                        css_weight(font.native_font().all_traits().normalized_weight());
+                    properties
+                })
                 .collect::<SmallVec<[_; 4]>>();
 
             let ix = font_kit::matching::find_best_match(
@@ -789,6 +795,39 @@ fn size_from_vector2f(vec: Vector2F) -> Size<f32> {
     size(vec.x(), vec.y())
 }
 
+// font-kit maps Core Text weights through its own table, which puts Medium (0.23) at 530, so a
+// request for 500 falls back to Regular. These are the weights AppKit gives each named weight.
+const CORE_TEXT_WEIGHTS: [(f64, f32); 9] = [
+    (-0.8, 100.),
+    (-0.6, 200.),
+    (-0.4, 300.),
+    (0., 400.),
+    (0.23, 500.),
+    (0.3, 600.),
+    (0.4, 700.),
+    (0.56, 800.),
+    (0.62, 900.),
+];
+
+fn css_weight(core_text_weight: f64) -> FontkitWeight {
+    let (lightest, _) = CORE_TEXT_WEIGHTS[0];
+    let (heaviest, heavy_weight) = CORE_TEXT_WEIGHTS[CORE_TEXT_WEIGHTS.len() - 1];
+    let core_text_weight = core_text_weight.clamp(lightest, heaviest);
+    let weight = CORE_TEXT_WEIGHTS
+        .windows(2)
+        .find_map(|pair| {
+            let ((lower, lower_weight), (upper, upper_weight)) = (pair[0], pair[1]);
+            (core_text_weight <= upper).then(|| {
+                let t = ((core_text_weight - lower) / (upper - lower)) as f32;
+                lower_weight + (upper_weight - lower_weight) * t
+            })
+        })
+        .unwrap_or(heavy_weight);
+    // Core Text stores traits as floats, so Medium reads back as 0.23000000417. Matching only
+    // prefers a face whose weight equals the request exactly.
+    FontkitWeight(weight.round())
+}
+
 fn fontkit_weight(value: FontWeight) -> FontkitWeight {
     FontkitWeight(value.0)
 }
@@ -847,7 +886,8 @@ mod tests {
     use crate::AppleTextSystem;
     use core_foundation::base::TCFType;
     use gpui::{
-        FontFallbacks, FontFeatures, FontId, FontRun, GlyphId, PlatformTextSystem, font, px,
+        Font, FontFallbacks, FontFeatures, FontId, FontRun, FontWeight, GlyphId,
+        PlatformTextSystem, font, px,
     };
     use std::sync::Arc;
 
@@ -870,6 +910,38 @@ mod tests {
         let state = fonts.0.read();
         assert!(!state.is_emoji(monochrome_id));
         assert!(state.is_emoji(color_id));
+    }
+
+    #[test]
+    fn named_weights_pick_their_faces() {
+        let fonts = AppleTextSystem::new();
+        for (family, weight, postscript_name) in [
+            (".SystemUIFont", FontWeight::LIGHT, ".SFNS-Light"),
+            (".SystemUIFont", FontWeight::NORMAL, ".SFNS-Regular"),
+            (".SystemUIFont", FontWeight::MEDIUM, ".SFNS-Medium"),
+            (".SystemUIFont", FontWeight::SEMIBOLD, ".SFNS-Semibold"),
+            (".SystemUIFont", FontWeight::BOLD, ".SFNS-Bold"),
+            (".SystemUIFont", FontWeight::EXTRA_BOLD, ".SFNS-Heavy"),
+            (".SystemUIFont", FontWeight::BLACK, ".SFNS-Black"),
+            ("Helvetica Neue", FontWeight::NORMAL, "HelveticaNeue"),
+            ("Helvetica Neue", FontWeight::MEDIUM, "HelveticaNeue-Medium"),
+            ("Helvetica Neue", FontWeight::BOLD, "HelveticaNeue-Bold"),
+            ("Menlo", FontWeight::MEDIUM, "Menlo-Regular"),
+            ("Menlo", FontWeight::SEMIBOLD, "Menlo-Bold"),
+        ] {
+            let font_id = fonts
+                .font_id(&Font {
+                    weight,
+                    ..font(family)
+                })
+                .unwrap();
+            let picked = fonts.0.read().fonts[font_id.0].postscript_name();
+            assert_eq!(
+                picked.as_deref(),
+                Some(postscript_name),
+                "{family} {weight:?}"
+            );
+        }
     }
 
     #[test]
