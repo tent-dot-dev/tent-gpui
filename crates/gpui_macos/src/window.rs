@@ -674,6 +674,9 @@ struct MacWindowState {
     // `None` until a callback is registered, so notifications during
     // construction are not queued for delivery to a callback registered later.
     last_visibility: Option<WindowVisibility>,
+    /// Set when a hidden window lets go of its drawables, until a frame it asks
+    /// for while visible has been required to present.
+    released_frame_memory: bool,
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     moved_callback: Option<Box<dyn FnMut()>>,
     display_changed_callback: Option<Box<dyn FnMut()>>,
@@ -905,6 +908,21 @@ impl MacWindowState {
                     .log_err();
             }
         }
+    }
+
+    /// Whether the next frame must present even if nothing changed, because the
+    /// window let go of its drawables while hidden. Frames asked for while it is
+    /// still hidden leave this for the first one after it is visible.
+    fn take_required_presentation(&mut self) -> bool {
+        let required = self.released_frame_memory
+            && self
+                .native_window()
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible);
+        if required {
+            self.released_frame_memory = false;
+        }
+        required
     }
 
     fn stop_display_link(&mut self) {
@@ -1189,6 +1207,7 @@ impl MacWindow {
                     activate_callback: None,
                     visibility_callback: None,
                     last_visibility: None,
+                    released_frame_memory: false,
                     resize_callback: None,
                     moved_callback: None,
                     display_changed_callback: None,
@@ -3304,6 +3323,8 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
         lock.start_display_link();
     } else {
         lock.stop_display_link();
+        lock.renderer.release_frame_memory();
+        lock.released_frame_memory = true;
     }
     drop(lock);
     // The only visibility source: AppKit posts this for covering, minimizing,
@@ -3520,8 +3541,10 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
             if let Some(mut callback) = lock.request_frame_callback.take() {
                 lock.renderer.set_presents_with_transaction(true);
                 lock.stop_display_link();
+                let require_presentation = lock.take_required_presentation();
                 drop(lock);
                 callback(RequestFrameOptions {
+                    require_presentation,
                     signal_at,
                     signal_source: FrameRequestSource::NativeCallback,
                     ..Default::default()
@@ -3646,8 +3669,10 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     if let Some(mut callback) = lock.request_frame_callback.take() {
         lock.renderer.set_presents_with_transaction(true);
         lock.stop_display_link();
+        let require_presentation = lock.take_required_presentation();
         drop(lock);
         callback(RequestFrameOptions {
+            require_presentation,
             signal_at,
             signal_source: FrameRequestSource::NativeCallback,
             ..Default::default()
@@ -3676,8 +3701,10 @@ extern "C" fn step(view: *mut c_void) {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        let require_presentation = lock.take_required_presentation();
         drop(lock);
         callback(RequestFrameOptions {
+            require_presentation,
             signal_at,
             signal_source,
             ..Default::default()
@@ -3697,9 +3724,11 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
+    let require_presentation = lock.take_required_presentation();
     drop(lock);
     frames.begin_frame();
     callback(RequestFrameOptions {
+        require_presentation,
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
         target_presentation_timestamp: frames.target_presentation_timestamp(),
@@ -3727,9 +3756,11 @@ fn draw_after_input(this: &AnyObject) {
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
+    let require_presentation = lock.take_required_presentation();
     drop(lock);
     view_link.clear_pending_wake();
     callback(RequestFrameOptions {
+        require_presentation,
         signal_at,
         signal_source: FrameRequestSource::LocalSchedule,
         ..Default::default()
