@@ -443,6 +443,23 @@ impl MetalRenderer {
         }
     }
 
+    /// Lets go of what a window nobody can see doesn't need: the drawables its
+    /// layer isn't showing, which the layer drops when its size changes, and the
+    /// idle instance buffers. Every window shares those, so one still drawing
+    /// makes its next buffer again.
+    pub fn release_frame_memory(&mut self) {
+        self.instance_buffer_pool.lock().buffers.clear();
+        if let Some(layer) = &self.layer {
+            let size = layer.drawableSize();
+            // A layer ignores a size of zero, which would leave it at 1x1.
+            if size.width < 1. || size.height < 1. {
+                return;
+            }
+            layer.setDrawableSize(CGSize::new(1., 1.));
+            layer.setDrawableSize(size);
+        }
+    }
+
     pub fn update_transparency(&mut self, transparent: bool) {
         self.opaque = !transparent;
         if let Some(layer) = &self.layer {
@@ -1687,6 +1704,35 @@ mod tests {
         for (width, height) in [(0, 0), (0, 64), (64, 0)] {
             renderer.update_drawable_size(size(DevicePixels(width), DevicePixels(height)));
             assert!(renderer.render_to_image(&Scene::default()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn release_frame_memory_empties_the_pool_and_keeps_the_size() -> Result<()> {
+        let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let mut renderer = MetalRenderer::new(pool.clone(), false, false)?;
+        for (width, height) in [(64, 32), (0, 0)] {
+            renderer.update_drawable_size(size(DevicePixels(width), DevicePixels(height)));
+            let layer = renderer
+                .layer
+                .as_ref()
+                .context("the renderer has a layer")?;
+            let before = layer.drawableSize();
+            let buffer = pool
+                .lock()
+                .acquire(&renderer.device, renderer.is_unified_memory)?;
+            pool.lock().release(buffer);
+            assert_eq!(pool.lock().buffers.len(), 1);
+
+            renderer.release_frame_memory();
+
+            assert!(pool.lock().buffers.is_empty());
+            let layer = renderer
+                .layer
+                .as_ref()
+                .context("the renderer has a layer")?;
+            assert_eq!(layer.drawableSize(), before);
         }
         Ok(())
     }
