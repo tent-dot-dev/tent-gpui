@@ -795,13 +795,15 @@ fn size_from_vector2f(vec: Vector2F) -> Size<f32> {
     size(vec.x(), vec.y())
 }
 
-// font-kit maps Core Text weights through its own table, which puts Medium (0.23) at 530, so a
-// request for 500 falls back to Regular. These are the weights AppKit gives each named weight.
-const CORE_TEXT_WEIGHTS: [(f64, f32); 9] = [
-    (-0.8, 100.),
-    (-0.6, 200.),
-    (-0.4, 300.),
+// font-kit maps Core Text weights through its own table, which puts the system font's Medium (0.23)
+// at 530, so a request for 500 falls back to Regular. Other foundries' fonts report 0.2 for Medium,
+// so both are 500.
+const CORE_TEXT_WEIGHTS: [(f64, f32); 10] = [
+    (-0.7, 100.),
+    (-0.5, 200.),
+    (-0.23, 300.),
     (0., 400.),
+    (0.2, 500.),
     (0.23, 500.),
     (0.3, 600.),
     (0.4, 700.),
@@ -883,6 +885,7 @@ mod lenient_font_attributes {
 
 #[cfg(test)]
 mod tests {
+    use super::css_weight;
     use crate::AppleTextSystem;
     use core_foundation::base::TCFType;
     use gpui::{
@@ -941,6 +944,20 @@ mod tests {
                 Some(postscript_name),
                 "{family} {weight:?}"
             );
+        }
+    }
+
+    #[test]
+    fn weights_from_other_foundries_match_their_names() {
+        for (core_text_weight, weight) in [
+            (-0.23, 300.),
+            (0., 400.),
+            (0.2, 500.),
+            (0.23, 500.),
+            (0.3, 600.),
+            (0.4, 700.),
+        ] {
+            assert_eq!(css_weight(core_text_weight as f32 as f64).0, weight);
         }
     }
 
