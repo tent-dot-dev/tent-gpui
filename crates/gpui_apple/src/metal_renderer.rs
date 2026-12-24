@@ -1712,7 +1712,7 @@ mod tests {
     fn release_frame_memory_empties_the_pool_and_keeps_the_size() -> Result<()> {
         let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
         let mut renderer = MetalRenderer::new(pool.clone(), false, false)?;
-        for (width, height) in [(64, 32), (0, 0)] {
+        for (width, height) in [(0, 0), (64, 32), (0, 0)] {
             renderer.update_drawable_size(size(DevicePixels(width), DevicePixels(height)));
             let layer = renderer
                 .layer
